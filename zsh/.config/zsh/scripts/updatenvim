@@ -12,8 +12,6 @@ cleanup() {
     if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR}" ]]; then
         echo "Cleaning up temporary directory: ${TMP_DIR}"
         rm -rf "${TMP_DIR}"
-        echo "done, nvim built from source into ${INSTALL_PREFIX}."
-        log "INFO" "new version $(nvim --version | head -1)"
     fi
 }
 
@@ -39,12 +37,18 @@ TMP_DIR=$(mktemp -d -t nvim_install_XXXXXX)
 trap cleanup EXIT INT TERM
 
 echo "cloning nvim into ${TMP_DIR}..."
-git clone --depth 1 "${REPO_URL}" "${TMP_DIR}"
+git clone --depth 1 --no-tags "${REPO_URL}" "${TMP_DIR}"
 
 cd "${TMP_DIR}"
 
 echo "building nvim (${BUILD_TYPE})..."
 make CMAKE_BUILD_TYPE="${BUILD_TYPE}" CMAKE_EXTRA_FLAGS="${EXTRA_FLAGS}"
 
+echo "removing old runtime files..."
+${SUDO_CMD} rm -rf "${INSTALL_PREFIX}/share/nvim/runtime" "${INSTALL_PREFIX}/lib/nvim/parser"
+
 echo "installing to ${INSTALL_PREFIX}..."
-${SUDO_CMD} make install
+${SUDO_CMD} cmake --install build
+
+echo "done, nvim built from source into ${INSTALL_PREFIX}."
+log "INFO" "new version $(nvim --version | head -1)"
