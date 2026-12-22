@@ -1,0 +1,13 @@
+#!/bin/zsh
+
+if systemctl --user is-active -q optical-audio; then
+    systemctl --user stop optical-audio
+    notify-send "🎧 Optical mode off"
+else
+    systemctl --user reset-failed optical-audio 2>/dev/null
+    if systemctl --user start optical-audio; then
+        notify-send "🎧 Optical mode on"
+    else
+        notify-send -u critical "🎧 Optical mode failed" "journalctl --user -u optical-audio"
+    fi
+fi

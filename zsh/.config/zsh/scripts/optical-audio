@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""optical-audio: supervisor for console -> PC audio over S/PDIF
+(console USB -> UT23 -> optical -> UR23 -> PipeWire). Works with any source on
+the UT23
+"""
+import os
+import select
+import signal
+import subprocess
+import sys
+import time
+
+import numpy as np
+
+CARD = "alsa_card.usb-HiFimeDIY_Audio_UR23_USB_SPDIF_Rx-01"
+PROFILE = "input:analog-stereo"
+ALSA_DEV = "hw:Rx,0"
+STATUS = "/proc/asound/Rx/pcm0c/sub0/status"
+UR23 = ("262a", "10e7")
+BRAVO = ("262a", "9023")  # Savitech default identity the UR23 sometimes boots as
+
+PROBE_INTERVAL = 3.0  # s between lock probes while waiting
+PROBE_TIME = 1.0      # s per probe
+START_GRACE = 3.0     # s allowed for the first samples after going live
+STALL = 1.0           # s without capture-pointer movement => signal lost
+IDLE_SECS = 2         # consecutive idle seconds while live => tear down
+MAX_GAIN = 32.0       # +30 dB; the PS5's -25 dB needs 17.96
+RATE = 48000
+RATE_TOL = 0.01       # streaming consoles measured within 0.15%, free-running UT23 ~2% fast
+OFFRATE_SECS = 2      # consecutive off-rate seconds while live => tear down
+
+stopping = False
+last_probe_err = None
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def notify(title, body="", urgency="low"):
+    subprocess.run(["notify-send", "-a", "Optical audio", "-u", urgency, title, body],
+                   stderr=subprocess.DEVNULL)
+
+
+def usb_present(vid_pid):
+    base = "/sys/bus/usb/devices"
+    for d in os.listdir(base):
+        try:
+            with open(f"{base}/{d}/idVendor") as v, open(f"{base}/{d}/idProduct") as p:
+                if (v.read().strip(), p.read().strip()) == vid_pid:
+                    return True
+        except OSError:
+            pass
+    return False
+
+
+def set_profile(profile):
+    r = subprocess.run(["pactl", "set-card-profile", CARD, profile],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode == 0
+
+
+def pcm_status():
+    """(state, hw_ptr) of the UR23 capture PCM; (None, None) if closed/absent."""
+    try:
+        text = open(STATUS).read()
+    except OSError:
+        return None, None
+    state = ptr = None
+    for line in text.splitlines():
+        if line.startswith("state:"):
+            state = line.split()[1]
+        elif line.startswith("hw_ptr"):
+            ptr = int(line.split()[-1])
+    return state, ptr
+
+
+def classify(words):
+    """words: 24-bit sample words (uint32, sign bits not extended).
+    'audio'  real audio from a streaming console
+    'idle'   UT23 not being streamed to (console resting): zeros + single-bit errors
+    'silent' exact digital zero"""
+    nz = words[words != 0]
+    if len(nz) < 10:
+        return "silent"
+    single = np.count_nonzero((nz & (nz - 1)) == 0)
+    # real audio: well under 1% of words are a single set bit
+    return "idle" if single >= len(nz) // 2 else "audio"
+
+
+def estimate_step(v):
+    """Grid step (in 24-bit LSBs) of a 16-bit source scaled by the UT23's
+    volume: 256 at 0 dB, 14.25 at -25 dB. None if there's too little audio.
+    Adjacent used values are one step apart (rounded), so the step is the mean
+    of the smallest gaps between distinct sample magnitudes."""
+    u = np.unique(np.abs(v[v != 0]))
+    if len(u) < 200:
+        return None
+    g = np.diff(u).astype(float)
+    q = np.percentile(g, 20)  # small gaps dominate; robust to stray bit errors
+    near = g[(g >= 0.5 * q) & (g <= 1.5 * q)]
+    return float(near.mean()) if len(near) >= 50 else None
+
+
+def gain_for(step):
+    if step is None or step < 2:  # no grid (true 24-bit or unknown): leave it
+        return 1.0
+    return min(MAX_GAIN, max(1.0, 256.0 / step))
+
+
+def set_gain(gain):
+    # two `linear` stages per channel (Mult is capped at 10 per stage)
+    m = f"{gain ** 0.5:.5f}"
+    r = subprocess.run(
+        ["pw-cli", "set-param", "optical_capture", "Props",
+         f'{{ params = [ "gainL1:Mult" {m} "gainL2:Mult" {m} "gainR1:Mult" {m} "gainR2:Mult" {m} ] }}'],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return r.returncode == 0
+
+
+def db(g):
+    return 20 * np.log10(g)
+
+
+def probe():
+    """(frames/s, kind, step) from opening the UR23 raw for PROBE_TIME.
+    frames/s is ~48000 when locked, 0 when not; None if the device couldn't be
+    opened. step: estimate_step() of what arrived."""
+    p = subprocess.Popen(
+        ["arecord", "-q", "-D", ALSA_DEV, "-f", "S24_3LE", "-c", "2", "-r", "48000", "-t", "raw"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    fd = p.stdout.fileno()
+    end = time.monotonic() + PROBE_TIME
+    first = last = None
+    first_len = total = 0
+    data = bytearray()
+    while (left := end - time.monotonic()) > 0:
+        r, _, _ = select.select([fd], [], [], left)
+        if not r:
+            break
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break  # arecord exited (error)
+        last = time.monotonic()
+        if first is None:
+            first, first_len = last, len(chunk)
+        total += len(chunk)
+        data += chunk
+    p.terminate()
+    try:
+        p.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    if first is None:
+        err = p.stderr.read().decode(errors="replace").strip()
+        # EIO is what the UR23 returns when it has no S/PDIF lock: that's just
+        # "no signal". Anything else (busy, gone) is reported, once per change.
+        if err and "Input/output error" not in err:
+            global last_probe_err
+            if err != last_probe_err:
+                log(f"probe: {err.splitlines()[-1]}")
+                last_probe_err = err
+            return None, None, None
+        return 0, None, None
+    b = np.frombuffer(bytes(data[:len(data) // 3 * 3]), np.uint8).reshape(-1, 3).astype(np.uint32)
+    w = b[:, 0] | (b[:, 1] << 8) | (b[:, 2] << 16)
+    kind = classify(w)
+    step = estimate_step(np.where(w >= 1 << 23, w.astype(np.int64) - (1 << 24), w))
+    # the first read is a burst of whatever was buffered at startup: rate is
+    # measured over the reads after it
+    if last - first < 0.3:
+        return (48000 if total > 6 * 4800 else 0), kind, step
+    return int((total - first_len) / 6 / (last - first)), kind, step
+
+
+class Tap:
+    """Unity-gain pw-record on the UR23 source, classified once per second."""
+
+    def __init__(self):
+        # restore-props=false: WirePlumber once saved a 5% volume for pw-record
+        # and would apply it here, turning everything into "silent"
+        self.p = subprocess.Popen(
+            ["pw-record", "--target", "alsa_input.usb-HiFimeDIY_Audio_UR23_USB_SPDIF_Rx-01.analog-stereo",
+             "-P", "{ node.name=optical_tap node.dont-move=true node.dont-reconnect=true "
+                   "state.restore-props=false state.restore-target=false }",
+             "--rate", "48000", "--channels", "2", "--format", "s32", "--raw", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        fd = self.p.stdout.fileno()
+        os.set_blocking(fd, False)
+        try:
+            import fcntl
+            fcntl.fcntl(fd, fcntl.F_SETPIPE_SZ, 1 << 20)  # never block pw-record
+        except OSError:
+            pass
+        self.buf = bytearray()
+
+    def seconds(self):
+        """(classification, step) of each full second received since the last call."""
+        while True:
+            try:
+                chunk = os.read(self.p.stdout.fileno(), 1 << 20)
+            except BlockingIOError:
+                break
+            if not chunk:
+                break
+            self.buf += chunk
+        out, sec = [], 48000 * 2 * 4
+        while len(self.buf) >= sec:
+            s32 = np.frombuffer(bytes(self.buf[:sec]), "<i4")
+            del self.buf[:sec]
+            out.append((classify((s32.view(np.uint32) >> 8) & 0xFFFFFF), estimate_step(s32 >> 8)))
+        return out
+
+    def alive(self):
+        return self.p.poll() is None
+
+    def close(self):
+        self.p.kill()
+        self.p.wait()
+
+
+def run_live(step):
+    """Bring the loopback up and supervise it. Returns the reason it ended."""
+    if not set_profile(PROFILE):
+        return "could not enable UR23 profile", False
+    child = subprocess.Popen(["pipewire", "-c", "optical-loopback.conf"])
+    started = time.monotonic()
+    last_ptr, last_move, moved = None, started, False
+    ptr_hist, offrate, next_rate_check = [], 0, started + 2.0
+    tap, idle = None, 0
+    gain, gain_set, pending = gain_for(step), False, None
+    reason = "stopped"
+    try:
+        while not stopping:
+            if child.poll() is not None:
+                reason = f"loopback exited ({child.returncode})"
+                break
+            now = time.monotonic()
+            state, ptr = pcm_status()
+            if state == "RUNNING" and ptr and ptr != last_ptr:
+                if last_ptr is not None:
+                    if not moved:
+                        log(f"live after {now - started:.1f}s")
+                        notify("🎧 Optical audio live")
+                    moved, last_move = True, now
+                last_ptr = ptr
+            if not moved and now - started > START_GRACE:
+                reason = "UR23 never started"
+                break
+            if moved and now - last_move > STALL:
+                reason = "signal lost"
+                break
+            # incoming clock: frames delivered per second over the last 2 s
+            if moved and ptr is not None:
+                ptr_hist.append((now, ptr))
+                ptr_hist = [(t, q) for t, q in ptr_hist if now - t <= 2.0]
+                if now >= next_rate_check and len(ptr_hist) > 5:
+                    next_rate_check = now + 1.0
+                    (t0, q0), (t1, q1) = ptr_hist[0], ptr_hist[-1]
+                    rate = (q1 - q0) / (t1 - t0) if t1 > t0 else RATE
+                    offrate = offrate + 1 if abs(rate - RATE) > RATE * RATE_TOL else 0
+                    if offrate >= OFFRATE_SECS:
+                        reason = f"console stopped streaming (UT23 free-running at {rate:.0f} Hz)"
+                        break
+            if not gain_set and now - started > 0.3:
+                gain_set = set_gain(gain)  # retried until the node exists
+                if gain_set:
+                    log(f"gain {db(gain):+.1f} dB")
+            if moved and (tap is None or not tap.alive()):
+                tap = Tap()
+            if tap:
+                for kind, st in tap.seconds():
+                    idle = idle + 1 if kind == "idle" else 0
+                    # follow volume changes on the console side; two agreeing
+                    # seconds before switching, so one odd window can't jump it
+                    if kind == "audio" and st is not None:
+                        g = gain_for(st)
+                        if abs(db(g) - db(gain)) > 0.5:
+                            if pending is not None and abs(db(g) - db(pending)) <= 0.5:
+                                if set_gain(g):
+                                    log(f"gain {db(gain):+.1f} -> {db(g):+.1f} dB (step {st:.2f})")
+                                    gain = g
+                                pending = None
+                            else:
+                                pending = g
+                        else:
+                            pending = None
+                if idle >= IDLE_SECS:
+                    reason = "console stopped streaming (UT23 idle)"
+                    break
+            time.sleep(0.2)
+    finally:
+        if tap:
+            tap.close()
+        child.terminate()
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+        set_profile("off")
+    return reason, moved
+
+
+def on_term(*_):
+    global stopping
+    stopping = True
+
+
+def main():
+    signal.signal(signal.SIGTERM, on_term)
+    signal.signal(signal.SIGINT, on_term)
+    set_profile("off")
+    fails = 0
+    warned_bravo = warned_missing = False
+    last_kind = None
+    log("optical mode on, waiting for signal")
+    while not stopping:
+        if not usb_present(UR23):
+            if usb_present(BRAVO):
+                if not warned_bravo:
+                    log("UR23 enumerated as Bravo-X (262a:9023)")
+                    notify("🎮 UR23 booted as 'Bravo-X'",
+                           "Waiting for the auto power-cycle; replug it if this stays", "critical")
+                    warned_bravo = True
+            elif not warned_missing:
+                log("UR23 not connected")
+                warned_missing = True
+            time.sleep(2)
+            continue
+        if warned_bravo or warned_missing:
+            log("UR23 present")
+        warned_bravo = warned_missing = False
+
+        set_profile("off")  # in case something re-enabled it
+        rate, kind, step = probe()
+        state = "no lock" if not rate or rate < 1000 else kind
+        if state in ("audio", "silent") and abs(rate - RATE) > RATE * RATE_TOL:
+            state = "offrate"  # UT23 free-running: console isn't streaming
+        if state != last_kind:
+            log({"no lock": "no S/PDIF signal",
+                 "idle": "UT23 idle (console resting), ignoring its junk",
+                 "offrate": f"signal at ~{rate} Hz, not {RATE}: UT23 free-running (console asleep), ignoring it",
+                 "silent": "signal locked, digital silence",
+                 "audio": "signal locked, audio"}.get(state, state))
+            last_kind = state
+        # only real audio at the right clock brings it up (see the docstring:
+        # silence is not proof the console is awake, and every go-live
+        # re-clocks desktop audio)
+        if state != "audio":
+            time.sleep(PROBE_INTERVAL)
+            continue
+
+        log(f"going live (~{rate} frames/s, step {step and round(step, 2)})")
+        reason, worked = run_live(step)
+        if stopping:
+            break
+        log(f"left live: {reason}")
+        last_kind = None
+        if worked:
+            fails = 0
+            notify("🎧 Optical audio paused", reason)
+            time.sleep(1)
+        else:
+            fails += 1
+            time.sleep(min(30, 2 ** fails))
+    set_profile("off")
+    log("optical mode off")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

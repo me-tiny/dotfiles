@@ -1,0 +1,86 @@
+#!/bin/zsh
+# console capture from elgato 4k x using mpv
+
+APP_ID=console-capture
+BAD_CTRL=0x1b21:0x2426 # asmedia asm4242 xhci
+
+CONSOLE_NODES=(optical_playback output.console_capture) # optical mode, card loopback
+discord_audio() {
+    local port src node ch
+    while sleep 2; do
+        local -A linked=()
+        port=
+        # pw-link -l -I: "  ID node:port", then its links as
+        # "  ID   |<-  ID node:port" (inputs) / "  ID   |->  ID ..." (outputs)
+        pw-link -l -I 2>/dev/null | while read -r a b c d; do
+            if [[ $b == '|->' ]]; then
+                continue
+            elif [[ $b != '|<-' ]]; then
+                port=$b
+            elif [[ $port == discord_capture:input_* ]]; then
+                src=$d
+                node=${src%:*}
+                if (( ${CONSOLE_NODES[(Ie)$node]} )); then
+                    linked[$src@$port]=1
+                else
+                    pw-link -d "$src" "$port" 2>/dev/null
+                fi
+            fi
+        done
+        pw-link -i 2>/dev/null | grep -q '^discord_capture:input_' || continue
+        for node in $CONSOLE_NODES; do
+            for ch in FL FR; do
+                [[ -n ${linked[$node:output_$ch@discord_capture:input_$ch]} ]] && continue
+                pw-link "$node:output_$ch" "discord_capture:input_$ch" 2>/dev/null
+            done
+        done
+    done
+}
+
+if pkill -f "^mpv .*--wayland-app-id=$APP_ID"; then
+    exit 0  # running instance cleans up its loopback when mpv exits
+fi
+
+dev=(/dev/v4l/by-id/usb-Elgato_Elgato_4K_X_*-video-index0(N))
+if [[ -z $dev ]]; then
+    notify-send -u critical "📺 Capture card not found" "Elgato 4K X isn't connected"
+    exit 1
+fi
+card=$(pactl list cards short | awk '$2 ~ /^alsa_card\.usb-Elgato_Elgato_4K_X/ {print $2; exit}')
+
+# the PCI xHCI controller above the card's usbN root hub
+sysdev=$(readlink -f /sys/class/video4linux/${${dev[1]:A}:t}/device)
+ctrl=${sysdev%%/usb[0-9]*}
+src=
+if [[ "$(<$ctrl/vendor):$(<$ctrl/device)" == $BAD_CTRL ]]; then
+    [[ -n $card ]] && pactl set-card-profile "$card" off
+    notify-send "📺 Console capture: video only" \
+        "The card is on a USB4 port that can't carry its audio. Use optical mode (togoptical) for sound."
+elif [[ -n $card ]]; then
+    pactl set-card-profile "$card" input:analog-stereo
+    for _ in {1..10}; do
+        src=$(pactl list sources short | awk '$2 ~ /^alsa_input\.usb-Elgato_Elgato_4K_X/ {print $2; exit}')
+        [[ -n $src ]] && break
+        sleep 0.2
+    done
+    [[ -z $src ]] && notify-send -u critical "📺 Capture card audio missing" "Video only"
+fi
+
+if [[ -n $src ]]; then
+    # dont-move so easyeffects doesn't wsteal capture side of virtual mic
+    # restore-props=false so it doesn't inherit a saved stream volume
+    pw-loopback -n console_capture -l 20 \
+        -C "$src" \
+        -i '{ node.dont-move=true state.restore-props=false node.description="Console capture (in)" }' \
+        -o '{ media.name="Console audio" node.description="Console audio" state.restore-props=false }' &
+    loop=$!
+fi
+discord_audio &
+watch=$!
+trap 'kill $loop $watch 2>/dev/null' EXIT INT TERM
+
+mpv "av://v4l2:${dev[1]}" \
+    --wayland-app-id=$APP_ID --title="Console" \
+    --profile=low-latency --untimed --no-cache --no-audio \
+    --demuxer-lavf-o=video_size=1920x1080,framerate=60,input_format=yuyv422 \
+    --keep-open=no --osc=no --really-quiet
