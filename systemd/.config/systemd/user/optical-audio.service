@@ -1,20 +1,3 @@
-# Optical audio ("optical mode"): UR23 (optical in) -> gain -> default sink.
-# Any console on the UT23 (PS5, Switch 2). Toggle with `togoptical` (bound in
-# hypr binds.lua). Safe to leave on.
-#
-# The service runs the optical-audio supervisor (zsh/scripts/optical-audio). It keeps
-# the UR23 card profile OFF until the UR23 actually has S/PDIF lock, then
-# starts the loopback (pipewire/optical-loopback.conf, gain set per console to
-# undo the UT23's hardware volume) and tears it down again within ~1 s when the signal
-# goes away. Why: without lock the UR23's ALSA pointer never advances, and
-# while it is in the graph PipeWire stalls / runs xrun recovery every cycle,
-# so everything crackles. With the profile off no UR23 node exists at all, so
-# nothing can crackle or pick it as the default mic.
-#
-# The UR23 USB rate must equal the incoming S/PDIF rate (adaptive endpoint,
-# no SRC): PS5 and Switch 2 = 48 kHz, set in wireplumber 51-ur23.conf, which also makes the
-# UR23 the graph driver (as a follower it never starts).
-
 [Unit]
 Description=Optical audio in (UR23 -> default sink)
 Requires=pipewire.service
